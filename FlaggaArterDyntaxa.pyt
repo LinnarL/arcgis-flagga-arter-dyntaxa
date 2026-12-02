@@ -39,11 +39,16 @@ Regler
   alltså att taxonet hittades och inte ingår i listan, aldrig att uppgiften saknas.
 - Fältvärden: textfält får Ja/Nej, heltalsfält 1/0. Har fältet en kodad domän används den
   kod vars kod eller beskrivning är ja/nej (1/0, yes/no, true/false).
+- Skriv om artnamn (valfritt): namnet ersätts med Dyntaxas rekommenderade namn i samma
+  kategori som det matchade namnet (svenskt -> svenskt, vetenskapligt eller synonym ->
+  vetenskapligt), med stor första bokstav. Rättar alltså stavning vid närmaste träff och
+  synonymer. Taxa över artnivå och namn som inte ryms i fältet lämnas oförändrade.
 
 Verktygstipsen skrivs till <verktygslåda>.<verktyg>.pyt.xml från TOOLTIPS när
 verktygslådan laddas.
 """
 import concurrent.futures
+import contextlib
 import difflib
 import json
 import os
@@ -132,6 +137,13 @@ TOOLTIPS = {
     "inv_field": (
         "Fält som sätts till Ja om arten finns i någon av de valda artlistorna för invasiva "
         "arter, annars Nej. Kräver SOS-nyckel. Lämna tomt för att inte fylla i invasiv."
+    ),
+    "fix_names": (
+        "Skriver om artnamnsfältet till Dyntaxas rekommenderade namn med stor första "
+        "bokstav, till exempel backsipa -> Backsippa. Svenska namn blir svenska och "
+        "vetenskapliga namn och synonymer blir gällande vetenskapligt namn. Taxa över "
+        "artnivå (till exempel namn på sp.) och namn som inte matchas lämnas oförändrade. "
+        "Varje ändring skrivs i loggen."
     ),
     "red_cats": (
         "Rödlistekategorier som räknas som rödlistad. Standard är RE, CR, EN, VU och NT. "
@@ -388,7 +400,8 @@ class Dyntaxa:
 
     def resolve(self, name):
         """
-        Slår upp ett namn. Returnerar en post med ok, och för träff taxonId, label, category,
+        Slår upp ett namn. Returnerar en post med ok, och för träff taxonId, label, name
+        (rekommenderat namn i det matchade namnets kategori, stor första bokstav), category,
         redlist (förkortning eller None), how (exakt eller närmaste), sim och ids (taxonet
         och dess föräldrar när de behövs); för miss reason.
         """
@@ -406,12 +419,17 @@ class Dyntaxa:
                                   ", ".join(_label(h) for h in hits[:5]))
                 how, sim = "exakt", 1.0
             else:
-                t, matched, sim = self._nearest(text)
+                t, text, sim = self._nearest(text)
                 how = "närmaste"
             ids = (self.parents(t["taxonId"]) | {t["taxonId"]}) if self.need_parents else set()
         except NoMatch as exc:
             return {"ok": False, "reason": str(exc)}
+        # Rekommenderat namn i samma kategori som det matchade namnet (synonym -> vetenskapligt)
+        cat = next((n["category"]["value"] for n in t["names"]
+                    if _fold(n["name"]) == _fold(text)), None)
+        name = _recommended(t, "SwedishName" if cat == "SwedishName" else "ScientificName")
         return {"ok": True, "taxonId": t["taxonId"], "label": _label(t),
+                "name": name[:1].upper() + name[1:],
                 "category": t["category"]["name"], "redlist": _redlist_abbreviation(t),
                 "how": how, "sim": sim, "ids": ids,
                 "above_species": t["category"]["value"] in RANKS_ABOVE_SPECIES}
@@ -480,9 +498,13 @@ def _fmt_duration(seconds):
 # Körning
 # =============================================================================
 
+def _rader(n):
+    return "{} {}".format(n, "rad" if n == 1 else "rader")
+
+
 def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
          red_cats=None, inv_lists=None, min_similarity=DEFAULT_MIN_SIMILARITY,
-         dyntaxa_key="", sos_key="", messages=None, workers=WORKERS):
+         dyntaxa_key="", sos_key="", messages=None, workers=WORKERS, fix_names=False):
     """Hela körningen. Returnerar en ordbok med räknare, för test och loggning."""
     flag_fields = {"red": red_field, "prot": prot_field, "inv": inv_field}
     chosen = {k: v for k, v in flag_fields.items() if v}
@@ -520,8 +542,8 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
                 n_blank += 1
                 continue
             counts[text] = counts.get(text, 0) + 1
-    messages.addMessage("    {} rader, {} unika namn, {} utan namn".format(
-        n_rows, len(counts), n_blank))
+    messages.addMessage("    {}, {} unika namn, {} utan namn".format(
+        _rader(n_rows), len(counts), n_blank))
     if not counts:
         raise ValueError("Inga artnamn att slå upp i {}.".format(name_field))
 
@@ -570,12 +592,26 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
     arcpy.SetProgressor("default", "Skriver fält")
     tally = {k: [0, 0] for k in chosen}
     updated = 0
-    with arcpy.da.UpdateCursor(in_table, [name_field] + list(chosen.values())) as cur:
+    renamed = {}                   # gammalt namn -> (nytt namn, antal rader)
+    too_long = set()
+    max_len = fields[name_field].length
+    # Lager med bilagor/relationsklasser kräver en edit session för att kunna skrivas.
+    workspace = _workspace_path(in_table)
+    session = arcpy.da.Editor(workspace) if workspace else contextlib.nullcontext()
+    with session, arcpy.da.UpdateCursor(in_table, [name_field] + list(chosen.values())) as cur:
         for row in cur:
             res = results.get((row[0] or "").strip())
             if not res or not res["ok"]:
                 continue
             out = [row[0]]
+            new = res["name"]
+            if fix_names and new and new != row[0] and not res["above_species"]:
+                if len(new) > max_len:
+                    too_long.add(new)
+                else:
+                    old = row[0].strip()
+                    renamed[old] = (new, renamed.get(old, (new, 0))[1] + 1)
+                    out[0] = new
             for i, key in enumerate(chosen, 1):
                 if key == "red":
                     flag = res["redlist"] in cats
@@ -601,10 +637,20 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
         messages.addMessage("{} namn matchades till närmaste träff i Dyntaxa. Kontrollera:"
                             .format(len(approx)))
         for n in sorted(approx)[:MAX_LISTED]:
-            messages.addMessage("    '{}' -> {} ({:.0f} %), {} rader".format(
-                n, approx[n]["label"], approx[n]["sim"] * 100, counts[n]))
+            messages.addMessage("    '{}' -> {} ({:.0f} %), {}".format(
+                n, approx[n]["label"], approx[n]["sim"] * 100, _rader(counts[n])))
         if len(approx) > MAX_LISTED:
             messages.addMessage("    ... och {} till".format(len(approx) - MAX_LISTED))
+    if fix_names:
+        messages.addMessage("Artnamn omskrivna enligt Dyntaxa: {} namn, {}".format(
+            len(renamed), _rader(sum(c for _, c in renamed.values()))))
+        for n in sorted(renamed):
+            new, c = renamed[n]
+            messages.addMessage("    '{}' -> '{}', {}".format(n, new, _rader(c)))
+        if too_long:
+            messages.addWarningMessage(
+                "{} namn ryms inte i {} ({} tecken) och skrevs inte om: {}".format(
+                    len(too_long), name_field, max_len, ", ".join(sorted(too_long))))
     if above:
         messages.addWarningMessage(
             "{} namn är bestämda högre än art ({}). Ja/Nej gäller då taxonet på den nivån, "
@@ -613,20 +659,21 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
     if missed:
         rows = sum(counts[n] for n in missed)
         messages.addWarningMessage(
-            "{} namn ({} rader) kunde inte matchas i Dyntaxa. Deras fält lämnades oförändrade:"
-            .format(len(missed), rows))
+            "{} namn ({}) kunde inte matchas i Dyntaxa. Deras fält lämnades oförändrade:"
+            .format(len(missed), _rader(rows)))
         for n in sorted(missed)[:MAX_LISTED]:
-            messages.addWarningMessage("    '{}' ({} rader): {}".format(
-                n, counts[n], missed[n]["reason"]))
+            messages.addWarningMessage("    '{}' ({}): {}".format(
+                n, _rader(counts[n]), missed[n]["reason"]))
         if len(missed) > MAX_LISTED:
             messages.addWarningMessage("    ... och {} till".format(len(missed) - MAX_LISTED))
     if n_blank:
-        messages.addWarningMessage("{} rader saknar artnamn och lämnades oförändrade."
-                                   .format(n_blank))
+        messages.addWarningMessage("{} saknar artnamn och lämnades oförändrad{}."
+                                   .format(_rader(n_blank), "" if n_blank == 1 else "e"))
     return {"rows": n_rows, "updated": updated, "blank": n_blank, "unique": len(names),
             "exact": sum(1 for r in results.values() if r["ok"] and r["how"] == "exakt"),
             "approx": {n: r["label"] for n, r in approx.items()},
-            "missed": {n: r["reason"] for n, r in missed.items()}, "tally": tally}
+            "missed": {n: r["reason"] for n, r in missed.items()}, "tally": tally,
+            "renamed": {n: new for n, (new, _) in renamed.items()}}
 
 
 # =============================================================================
@@ -716,6 +763,8 @@ class FlaggaArter:
             p.filter.list = ["Text", "Short", "Long"]
             p.parameterDependencies = [p_in.name]
             flag.append(p)
+        p_fix = param("fix_names", "Skriv om artnamn enligt Dyntaxa", "GPBoolean")
+        p_fix.value = False
         p_out = param("out_table", "Uppdaterad tabell", "GPTableView", "Derived",
                       direction="Output")
         p_out.parameterDependencies = [p_in.name]
@@ -745,7 +794,7 @@ class FlaggaArter:
         p_save = param("save_keys", "Spara nycklarna på den här datorn", "GPBoolean",
                        category=cat)
         p_save.value = False
-        return [p_in, p_name, *flag, p_out, p_red, p_inv, p_sim, p_dyn, p_sos, p_save]
+        return [p_in, p_name, *flag, p_fix, p_out, p_red, p_inv, p_sim, p_dyn, p_sos, p_save]
 
     def isLicensed(self):
         return True
@@ -794,7 +843,8 @@ class FlaggaArter:
                  red_cats=list(p["red_cats"].values or []),
                  inv_lists=list(p["inv_lists"].values or []),
                  min_similarity=p["min_similarity"].value or DEFAULT_MIN_SIMILARITY,
-                 dyntaxa_key=dyn, sos_key=sos, messages=messages)
+                 dyntaxa_key=dyn, sos_key=sos, messages=messages,
+                 fix_names=bool(p["fix_names"].value))
             p["out_table"].value = p["in_table"].value
         except ValueError as exc:
             error = str(exc)
