@@ -75,6 +75,9 @@ def _annex1(lines):
     for flags, text, is_plant in entries:
         if not ("N" in flags or (not is_plant and "n" in flags)):
             continue
+        # "populationer utanför Sverige, ...": skyddet gäller inte i Sverige (bäver).
+        if re.search(r"utanför[^)]*\bSverige\b", " ".join(text.split())):
+            continue
         m = LATIN.match(_fix(" ".join(text.split())))
         if not m:
             continue                  # "samtliga övriga arter": täcks av GROUPS
