@@ -35,6 +35,7 @@ ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och fyller i va
 | Rödlistekategorier | Standard RE, CR, EN, VU, NT. DD kan läggas till. |
 | Artlistor för invasiv | Standard EU-förordning 1143/2014 och Nationell förteckning över invasiva främmande arter. Alla främmande arter i Sverige kan väljas. |
 | Minsta likhet (%) | Standard 85. Gräns för närmaste träff. 100 kräver exakt namn. |
+| Utdatatabell för varningar och fel | Valfri. En rad per namn som inte matchats, matchats till närmaste träff eller är bestämt högre än art, samt fel som stoppat körningen. Kolumner: Typ, Namn, Antal rader, Meddelande. |
 | Dyntaxa-databas | Förvald: medföljande `dwca.zip`. Tomt fält ger uppslag på nätet. |
 | Databasens datum | Visar när den valda filen skapades och var en nyare finns. |
 | Dyntaxa-nyckel, SOS-nyckel | Lämnas tomma om nyckeln är sparad eller finns i miljövariabeln `DYNTAXA_KEY` respektive `ARTDATABANKEN_API_KEY`. |

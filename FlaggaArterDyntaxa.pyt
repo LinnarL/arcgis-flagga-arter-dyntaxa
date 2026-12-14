@@ -219,6 +219,12 @@ TOOLTIPS = {
         "fältet för att i stället slå upp på nätet. Invasiv och direktivbilagorna hämtas "
         "alltid från SOS."
     ),
+    "log_table": (
+        "Valfri tabell (geodatabas, .dbf, .xlsx eller .csv) med körningens varningar, fel och "
+        "närmaste träffar att kontrollera: en rad per namn med typ, namn, antal rader och "
+        "meddelande. Alla namn kommer med, även de som loggen kortar av. Tabellen skapas "
+        "även om den blir tom."
+    ),
     "db_info": (
         "Datum då den valda Dyntaxa-filen skapades och sidan där en nyare kan hämtas: "
         + DYNTAXA_PAGE
@@ -717,6 +723,30 @@ def _write_file(table, path):
                 writer.writerows([text(v) for v in row] for row in cur)
 
 
+def _write_log(entries, path):
+    """Skriv [(typ, namn, antal rader, meddelande)] till en tabell."""
+    table = r"memory\logg_" + uuid.uuid4().hex
+    arcpy.management.CreateTable("memory", table.split("\\")[1])
+    arcpy.management.AddFields(table, [["Typ", "TEXT", "Typ", 20], ["Namn", "TEXT", "Namn", 255],
+                                       ["Antal_rader", "LONG", "Antal rader"],
+                                       ["Meddelande", "TEXT", "Meddelande", 2000]])
+    try:
+        with arcpy.da.InsertCursor(table, ["Typ", "Namn", "Antal_rader", "Meddelande"]) as cur:
+            for kind, name, rows, text in entries:
+                cur.insertRow((kind, name[:255], rows, text[:2000]))
+        if path.lower().endswith((".xlsx", ".csv")):
+            _write_file(table, path)
+        else:
+            arcpy.conversion.ExportTable(table, path)
+    except PermissionError:
+        raise ValueError("Kan inte skriva {}. Stäng filen om den är öppen i Excel.".format(path))
+    finally:
+        try:
+            arcpy.management.Delete(table)
+        except arcpy.ExecuteError:
+            pass
+
+
 def _fmt_duration(seconds):
     seconds = int(seconds)
     if seconds < 90:
@@ -736,7 +766,7 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
          red_cats=None, inv_lists=None, min_similarity=DEFAULT_MIN_SIMILARITY,
          dyntaxa_key="", sos_key="", messages=None, workers=WORKERS, fix_names=False,
          cat_field=None, para_field=None, bird_field=None, hab_field=None, out_table=None,
-         dwca_file=None):
+         dwca_file=None, log_table=None):
     """Hela körningen. Returnerar en ordbok med räknare, för test och loggning."""
     flag_fields = {"red": red_field, "prot": prot_field, "inv": inv_field, "cat": cat_field,
                    "para": para_field, "bird": bird_field, "hab": hab_field}
@@ -985,6 +1015,21 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
     if n_blank:
         messages.addWarningMessage("{} saknar artnamn och lämnades oförändrad{}."
                                    .format(_rader(n_blank), "" if n_blank == 1 else "e"))
+    if log_table:
+        entries = [("Varning", n, counts[n], "Kunde inte matchas: " + missed[n]["reason"])
+                   for n in sorted(missed)]
+        entries += [("Kontrollera", n, counts[n], "Närmaste träff: {} ({:.0f} %)".format(
+            approx[n]["label"], approx[n]["sim"] * 100)) for n in sorted(approx)]
+        entries += [("Varning", n, counts[n], "Bestämd högre än art; Ja/Nej gäller den nivån")
+                    for n in sorted(above)]
+        entries += [("Varning", n, None, "Ryms inte i {} och skrevs inte om".format(name_field))
+                    for n in sorted(too_long)]
+        entries += [("Varning", "", None, "Fältet {} är för kort; {} tecken behövs".format(f, need))
+                    for f, need in too_short.items()]
+        if n_blank:
+            entries.append(("Varning", "", n_blank, "Rader utan artnamn lämnades oförändrade"))
+        _write_log(entries, log_table)
+        messages.addMessage("Varningar och fel: {} rader i {}".format(len(entries), log_table))
     return {"rows": n_rows, "updated": updated, "blank": n_blank, "unique": len(names),
             "exact": sum(1 for r in results.values() if r["ok"] and r["how"] == "exakt"),
             "approx": {n: r["label"] for n, r in approx.items()},
@@ -1093,6 +1138,8 @@ class FlaggaArter:
         p_info = param("db_info", "Databasens datum", "GPString")
         p_info.enabled = False
         p_info.value = _db_info(p_dwca.valueAsText)
+        p_log = param("log_table", "Utdatatabell för varningar och fel", ["DETable", "DEFile"],
+                      direction="Output")
         p_out = param("out_table", "Utdatatabell", ["DETable", "DEFile"], direction="Output")
         p_updated = param("updated_table", "Uppdaterad tabell", "GPTableView", "Derived",
                           direction="Output")
@@ -1123,7 +1170,7 @@ class FlaggaArter:
         p_save = param("save_keys", "Spara nycklarna på den här datorn", "GPBoolean",
                        category=cat)
         p_save.value = False
-        return [p_in, p_name, *flag, p_out, p_fix, p_dwca, p_info, p_updated, p_red, p_inv, p_sim,
+        return [p_in, p_name, *flag, p_out, p_fix, p_dwca, p_info, p_log, p_updated, p_red, p_inv, p_sim,
                 p_dyn, p_sos, p_save]
 
     def isLicensed(self):
@@ -1157,6 +1204,13 @@ class FlaggaArter:
                         "Excel och CSV går inte att ändra på plats. Ange en utdatatabell.")
             except (OSError, RuntimeError, AttributeError):
                 pass
+        log = p["log_table"].valueAsText
+        if log:
+            if os.path.splitext(log)[1].lower() not in ("", ".dbf", ".xlsx", ".csv"):
+                p["log_table"].setErrorMessage(
+                    "Utdata måste vara en geodatabastabell, .dbf, .xlsx eller .csv.")
+            elif out and os.path.normcase(log) == os.path.normcase(out):
+                p["log_table"].setErrorMessage("Välj en annan tabell än Utdatatabell.")
         names = [p[n].valueAsText.lower() for n in ("name_field", *chosen) if p[n].value]
         if len(set(names)) != len(names):
             for n in chosen:
@@ -1191,11 +1245,17 @@ class FlaggaArter:
                  cat_field=p["cat_field"].valueAsText, para_field=p["para_field"].valueAsText,
                  bird_field=p["bird_field"].valueAsText, hab_field=p["hab_field"].valueAsText,
                  out_table=p["out_table"].valueAsText,
-                 dwca_file=p["dwca_file"].valueAsText)
+                 dwca_file=p["dwca_file"].valueAsText,
+                 log_table=p["log_table"].valueAsText)
             if not p["out_table"].valueAsText:
                 p["updated_table"].value = p["in_table"].value
-        except ValueError as exc:
+        except (ValueError, arcpy.ExecuteError) as exc:
             error = str(exc)
+            if p["log_table"].valueAsText:
+                try:
+                    _write_log([("Fel", "", None, error)], p["log_table"].valueAsText)
+                except (ValueError, OSError, arcpy.ExecuteError) as log_exc:
+                    messages.addWarningMessage("Loggtabellen kunde inte skrivas: {}".format(log_exc))
         finally:
             arcpy.ResetProgressor()
         if error:
