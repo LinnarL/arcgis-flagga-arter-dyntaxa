@@ -1,13 +1,13 @@
 # Flagga arter från Dyntaxa
 
-ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och sätter upp till tre valfria fält till Ja eller Nej: rödlistad, skyddad (fridlyst) och invasiv. Namn som inte stavas exakt matchas mot närmaste träff. Namn som inte kan matchas varnas om och lämnas oförändrade. Valfritt kan artnamnen också skrivas om till Dyntaxas rekommenderade namn.
+ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och fyller i valfria fält: rödlistad, skyddad (fridlyst) och invasiv (Ja/Nej) samt rödlistekategori, paragraf i artskyddsförordningen och bilaga i fågel- och habitatdirektivet. Fungerar på lager, tabeller, Excel och CSV. Namn som inte stavas exakt matchas mot närmaste träff. Namn som inte kan matchas varnas om och lämnas oförändrade. Valfritt kan artnamnen också skrivas om till Dyntaxas rekommenderade namn.
 
 ## Krav
 
 - ArcGIS Pro 3.x (utvecklat och testat på 3.6). Inga paket utöver dem som följer med Pro.
 - Prenumerationsnyckel från [api-portal.artdatabanken.se](https://api-portal.artdatabanken.se/):
   - Dyntaxa Taxon Service räcker för rödlistad.
-  - Species Observation System (SOS) krävs för skyddad och invasiv. SOS-nyckeln fungerar också mot Dyntaxa, så en nyckel med båda prenumerationerna räcker.
+  - Species Observation System (SOS) krävs för skyddad, invasiv och direktivbilagorna. SOS-nyckeln fungerar också mot Dyntaxa, så en nyckel med båda prenumerationerna räcker.
 - Internetåtkomst till `api.artdatabanken.se`.
 
 ## Lägga till i ArcGIS Pro
@@ -20,9 +20,13 @@ ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och sätter upp
 
 | Parameter | Beskrivning |
 |---|---|
-| Indatatabell | Lager eller tabell. Fälten ändras på plats, som i Beräkna fält. Urval och definitionsfråga gäller: bara de raderna läses och ändras. |
+| Indatatabell | Lager, tabell, Excel-blad eller CSV. Utan utdatatabell ändras fälten på plats, som i Beräkna fält. Urval och definitionsfråga gäller: bara de raderna läses, ändras och kopieras. |
 | Artnamnsfält | Textfält med svenska eller vetenskapliga namn eller synonymer, med eller utan auktor. |
-| Fält för rödlistad, skyddad, invasiv | Valfria. Textfält får Ja/Nej, heltalsfält 1/0. Har fältet en kodad domän används dess ja/nej-värden. Minst ett fält måste väljas. |
+| Fält för rödlistad, skyddad, invasiv | Valfria. Textfält får Ja/Nej, heltalsfält 1/0. Har fältet en kodad domän används dess ja/nej-värden. Minst ett fält måste väljas. Ett nytt namn skapar fältet. |
+| Fält för rödlistekategori | Valfritt textfält. Kategorin i Dyntaxa, till exempel VU eller LC. |
+| Fält för fridlyst enligt | Valfritt textfält. Paragraf, till exempel 4 §, 4 a §, 6 §, 8 § eller 9 § (vissa län). |
+| Fält för fågeldirektivet, habitatdirektivet | Valfria textfält. Bilaga 1, 2 respektive 2, 4, 5. |
+| Utdatatabell | Valfri. Geodatabastabell, .dbf, .xlsx eller .csv (semikolon, decimalkomma). Alla rader och fält kopieras utan geometri; indata ändras inte. Krävs för Excel och CSV. |
 | Skriv om artnamn enligt Dyntaxa | Av som standard. Ersätter artnamnet med Dyntaxas rekommenderade namn med stor första bokstav: svenskt namn blir svenskt, vetenskapligt namn och synonym blir gällande vetenskapligt. Rättar stavning vid närmaste träff. Taxa över artnivå, omatchade namn och namn som inte ryms i fältet lämnas oförändrade. Alla ändringar listas i loggen. |
 | Rödlistekategorier | Standard RE, CR, EN, VU, NT. DD kan läggas till. |
 | Artlistor för invasiv | Standard EU-förordning 1143/2014 och Nationell förteckning över invasiva främmande arter. Alla främmande arter i Sverige kan väljas. |
@@ -35,6 +39,9 @@ ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och sätter upp
 - Rödlistad: taxonets egen kategori i Dyntaxa ingår i de valda kategorierna.
 - Skyddad: taxonet finns i Artdatabankens artlista Fridlysta arter (SOS lista 1).
 - Invasiv: taxonet finns i någon av de valda artlistorna.
+- Fridlyst enligt: alla vilda fåglar får 4 §. Övriga slås upp i `paragrafer.json`, byggd ur artskyddsförordningen (2007:845) hos riksdagen: bilaga 1 märkta N eller n ger 4 a § (djur) eller 7 § (växter), bilaga 2 ger 5 a, 6, 8 eller 9 §, och orkidéer och lummerväxter får gruppens paragraf. Loggen visar vilken lydelse tabellen bygger på. Kör `propy bygg_paragraftabell.py` när förordningen ändrats.
+- Listan Fridlysta arter innehåller även arter som förordningen bara förbjuder vissa fångstmetoder för (5 §, till exempel lax och mård). De får Ja i skyddad men ingen paragraf, liksom några växter vars namn skiljer sig mellan förordningen och Dyntaxa. Säger både skyddad och paragraf olika varnar verktyget.
+- Fågeldirektivet: SOS artlistor 15 och 16. Habitatdirektivet: 9, 10, 11 och 12.
 - Skyddad och invasiv ärvs nedåt: en underart av en fridlyst art räknas som skyddad. Rödlistad ärvs inte, eftersom kategorin är satt per taxon.
 
 ## Att tänka på

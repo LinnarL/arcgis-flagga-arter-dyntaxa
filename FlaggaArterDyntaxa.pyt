@@ -3,10 +3,11 @@
 Flagga arter från Dyntaxa
 =========================
 
-Läser artnamn ur ett fält i ett lager eller en tabell, slår upp varje namn i Dyntaxa
-och sätter upp till tre valfria fält till Ja/Nej: rödlistad, skyddad och invasiv. Som
-Beräkna fält ändras indata på plats; fälten väljs av användaren och tabellens urval och
-definitionsfråga gäller (bara de raderna läses och ändras).
+Läser artnamn ur ett fält i ett lager eller en tabell (även Excel och CSV), slår upp varje
+namn i Dyntaxa och fyller i valfria fält: rödlistad, skyddad och invasiv (Ja/Nej) samt
+rödlistekategori, fridlysningsparagraf, fågeldirektivets och habitatdirektivets bilaga (text).
+Utan utdatatabell ändras indata på plats, som i Beräkna fält. Tabellens urval och
+definitionsfråga gäller (bara de raderna läses, ändras och kopieras).
 
 Datakällor
 ----------
@@ -20,7 +21,10 @@ Species Observation System (SOS), artlistor:
                         GET /TaxonLists/{id}/Taxa -> [{id, scientificName, swedishName, ...}]
                         1 Fridlysta arter, 4 Främmande arter i Sverige, 5 EU-förordning
                         1143/2014, 42 Nationell förteckning över invasiva främmande arter
-                        (id kontrollerade 2026-11-24).
+                        (id kontrollerade 2026-11-24). 9-10, 11, 12 Habitatdirektivets bilaga
+                        2, 4 och 5; 15, 16 Fågeldirektivets bilaga 1 och 2 (2026-12-14).
+Artskyddsförordningen  : paragrafer.json, byggd ur riksdagens text av bygg_paragraftabell.py.
+                        Paragrafen finns varken i Dyntaxa eller SOS.
 Nycklar               : https://api-portal.artdatabanken.se/ (Ocp-Apim-Subscription-Key).
                         En Dyntaxa-nyckel räcker för namn och rödlistning. SOS-nyckeln krävs
                         för skyddad och invasiv, och fungerar också mot Dyntaxa (kontrollerat);
@@ -35,6 +39,9 @@ Regler
 - Rödlistad: taxonets egen kategori i Dyntaxa ingår i de valda kategorierna. Skyddad och
   invasiv: taxonet eller något taxon över det (art, släkte, familj) finns i artlistan, så
   en underart av en fridlyst art räknas som skyddad.
+- Fridlyst enligt: fåglar 4 §; annars tabellens post för taxonet, i andra hand för taxa över
+  det (art, släkte), i tredje hand grupposter (orkidéer 8 §, lummerväxter 9 §).
+- Excel och CSV går bara att läsa i arcpy och kräver därför en utdatatabell.
 - Namn som inte kan matchas (eller är tomma) lämnas oförändrade och varnas om. Nej betyder
   alltså att taxonet hittades och inte ingår i listan, aldrig att uppgiften saknas.
 - Fältvärden: textfält får Ja/Nej, heltalsfält 1/0. Har fältet en kodad domän används den
@@ -49,6 +56,7 @@ verktygslådan laddas.
 """
 import concurrent.futures
 import contextlib
+import csv
 import difflib
 import json
 import os
@@ -57,6 +65,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from xml.sax.saxutils import escape
 
 import arcpy
@@ -86,6 +95,15 @@ AMBIGUITY_MARGIN = 0.02        # närmaste träff får inte ha ett annat taxon s
 DEFAULT_MIN_SIMILARITY = 85
 
 LIST_PROTECTED = 1             # Fridlysta arter
+LISTS_BIRD = {"1": (15,), "2": (16,)}                  # bilaga -> artlistor i SOS
+LISTS_HABITAT = {"2": (9, 10), "4": (11,), "5": (12,)}
+PARAGRAPH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paragrafer.json")
+FLAG_PARAMS = ("red_field", "prot_field", "inv_field",
+               "cat_field", "para_field", "bird_field", "hab_field")
+TEXT_FIELDS = {"cat": 10, "para": 50, "bird": 50, "hab": 50}   # nya textfälts längd
+LABELS = {"red": "Rödlistad", "prot": "Skyddad", "inv": "Invasiv",
+          "cat": "Rödlistekategori", "para": "Fridlyst enligt",
+          "bird": "Fågeldirektivet", "hab": "Habitatdirektivet"}
 RED_CATEGORIES = {             # visningsnamn -> förkortning i Dyntaxas redlistCategory
     "Nationellt utdöd (RE)": "RE",
     "Akut hotad (CR)": "CR",
@@ -108,15 +126,21 @@ YES_WORDS = {"ja", "yes", "1", "true", "j", "y"}
 NO_WORDS = {"nej", "no", "0", "false", "n"}
 
 TOOL_SUMMARY = (
-    "Slår upp artnamn i Dyntaxa och sätter valda fält till Ja eller Nej för rödlistad, "
-    "skyddad (fridlyst) och invasiv art. Namn som inte stavas exakt matchas mot närmaste "
-    "träff. Namn som inte kan matchas varnas om och lämnas oförändrade."
+    "Slår upp artnamn i Dyntaxa och fyller i valda fält: rödlistad, skyddad (fridlyst) och "
+    "invasiv art (Ja/Nej) samt rödlistekategori, fridlysningsparagraf och bilaga i fågel- "
+    "och habitatdirektivet. Fungerar på lager, tabeller, Excel och CSV. Namn som inte stavas "
+    "exakt matchas mot närmaste träff. Namn som inte kan matchas varnas om och lämnas "
+    "oförändrade."
 )
+
+_NEW = (" Välj ett befintligt fält eller skriv ett nytt namn, så skapas fältet. Lämna tomt "
+        "för att inte fylla i uppgiften.")
 
 TOOLTIPS = {
     "in_table": (
-        "Lager eller tabell med artnamnen. Fälten ändras på plats, som i Beräkna fält. "
-        "Finns ett urval eller en definitionsfråga på lagret läses och ändras bara de raderna. "
+        "Lager, tabell, Excel-blad eller CSV-fil med artnamnen. Utan utdatatabell ändras "
+        "fälten på plats, som i Beräkna fält; Excel och CSV kräver en utdatatabell. "
+        "Finns ett urval eller en definitionsfråga på lagret gäller bara de raderna. "
         "Spara eller stoppa pågående redigering innan verktyget körs."
     ),
     "name_field": (
@@ -127,16 +151,41 @@ TOOLTIPS = {
     "red_field": (
         "Fält som sätts till Ja om arten har någon av de valda rödlistekategorierna i "
         "Dyntaxa, annars Nej. Textfält får Ja/Nej och heltalsfält 1/0; har fältet en kodad "
-        "domän används dess ja/nej-värden. Lämna tomt för att inte fylla i rödlistad."
+        "domän används dess ja/nej-värden." + _NEW
     ),
     "prot_field": (
         "Fält som sätts till Ja om arten finns i Artdatabankens artlista Fridlysta arter "
         "(artskyddsförordningen), annars Nej. En underart eller varietet av en fridlyst art "
-        "räknas som skyddad. Kräver SOS-nyckel. Lämna tomt för att inte fylla i skyddad."
+        "räknas som skyddad. Kräver SOS-nyckel." + _NEW
     ),
     "inv_field": (
         "Fält som sätts till Ja om arten finns i någon av de valda artlistorna för invasiva "
-        "arter, annars Nej. Kräver SOS-nyckel. Lämna tomt för att inte fylla i invasiv."
+        "arter, annars Nej. Kräver SOS-nyckel." + _NEW
+    ),
+    "cat_field": (
+        "Textfält som får artens rödlistekategori i Dyntaxa, till exempel VU, NT eller LC. "
+        "Tomt om arten inte är bedömd." + _NEW
+    ),
+    "para_field": (
+        "Textfält som får paragrafen i artskyddsförordningen som arten är fridlyst enligt, "
+        "till exempel 4 § (alla vilda fåglar), 4 a §, 6 § eller 8 §. Tomt om arten inte är "
+        "fridlyst. Bygger på en tabell ur förordningen; loggen visar vilken lydelse. "
+        "(vissa län) betyder att arten bara är fridlyst i några län; länsstyrelsernas egna "
+        "fridlysningar ingår inte." + _NEW
+    ),
+    "bird_field": (
+        "Textfält som får Bilaga 1, Bilaga 2 eller Bilaga 1, 2 enligt fågeldirektivet, annars "
+        "tomt. Kräver SOS-nyckel." + _NEW
+    ),
+    "hab_field": (
+        "Textfält som får bilaga i art- och habitatdirektivet, till exempel Bilaga 2, 4, "
+        "annars tomt. Kräver SOS-nyckel." + _NEW
+    ),
+    "out_table": (
+        "Valfri ny tabell: geodatabastabell, .dbf, .xlsx eller .csv. Alla rader och fält "
+        "kopieras dit (utan geometri) och uppgifterna fylls i där; indata ändras inte. "
+        "CSV skrivs med semikolon och decimalkomma. Lämna tomt för att ändra indata på plats. "
+        "En befintlig fil skrivs över om Överskriv utdata är på."
     ),
     "fix_names": (
         "Skriver om artnamnsfältet till Dyntaxas rekommenderade namn med stor första "
@@ -168,8 +217,8 @@ TOOLTIPS = {
         "geoprocessing-historik om den skrivs här."
     ),
     "sos_key": (
-        "Prenumerationsnyckel för Species Observation System, krävs bara för skyddad och "
-        "invasiv. Lämnas den tom används en sparad nyckel eller miljövariabeln "
+        "Prenumerationsnyckel för Species Observation System, krävs för skyddad, invasiv och "
+        "direktivbilagorna. Lämnas den tom används en sparad nyckel eller miljövariabeln "
         + ENV_SOS + ". Nyckeln sparas i projektets geoprocessing-historik om den skrivs här."
     ),
     "save_keys": (
@@ -435,6 +484,32 @@ class Dyntaxa:
                 "above_species": t["category"]["value"] in RANKS_ABOVE_SPECIES}
 
 
+def _paragraph_table():
+    try:
+        with open(PARAGRAPH_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        raise ValueError("Filen paragrafer.json saknas eller är trasig. Den ska ligga bredvid "
+                         "verktygslådan.")
+
+
+def _paragraph(table, taxon_id, ids):
+    """Fridlysningsparagraf för taxonet (ids = taxonet och dess föräldrar), eller ""."""
+    found = set(table["taxa"].get(str(taxon_id), ()))
+    for source in ("taxa", "groups"):
+        if not found:
+            found = {p for i in ids for p in table[source].get(str(i), ())}
+    if table["birds"] in ids:
+        found.add("4 §")
+    return ", ".join(sorted(found, key=lambda x: (int(x.split()[0]), x)))
+
+
+def _annexes(lists, ids):
+    """"Bilaga 1, 2" för de bilagor vars artlistor innehåller taxonet, annars ""."""
+    hits = [annex for annex, members in lists.items() if ids & members]
+    return "Bilaga " + ", ".join(hits) if hits else ""
+
+
 def _list_ids(list_id, key):
     """Taxon-id i en artlista i SOS."""
     return {x["id"] for x in _get_json("{}/TaxonLists/{}/Taxa".format(SOS_API, list_id),
@@ -487,6 +562,56 @@ def _yes_no(dataset, field):
     return yes, no
 
 
+def _read_only(dataset):
+    """Excel och textfiler går inte att skriva i med arcpy."""
+    d = arcpy.Describe(dataset)
+    path = d.catalogPath.lower()
+    return d.dataType == "TextFile" or ".xls" in path or path.endswith((".csv", ".txt"))
+
+
+def _find_field(fields, name):
+    """Fältet med detta namn eller alias (utan hänsyn till versaler), eller None."""
+    key = name.strip().lower()
+    for attr in ("name", "aliasName"):
+        for f in fields:
+            if getattr(f, attr).lower() == key:
+                return f
+    return None
+
+
+def _copied_field(fields, name):
+    """Fältet i en kopia som motsvarar indatafältet (dBASE kortar namnen till 10 tecken)."""
+    f = _find_field(fields, name) or _find_field(fields, name[:10])
+    if f is None:
+        raise ValueError("Fältet {} finns inte i den kopierade tabellen.".format(name))
+    return f.name
+
+
+def _write_file(table, path):
+    """Skriv tabellen till .xlsx eller .csv med alias som rubriker."""
+    fields = [f for f in arcpy.ListFields(table)
+              if f.type not in ("OID", "Geometry", "Blob", "Raster")]
+    header = [f.aliasName or f.name for f in fields]
+    with arcpy.da.SearchCursor(table, [f.name for f in fields]) as cur:
+        if path.lower().endswith(".xlsx"):
+            import openpyxl
+            book = openpyxl.Workbook(write_only=True)
+            sheet = book.create_sheet("Blad1")
+            sheet.append(header)
+            for row in cur:
+                sheet.append(list(row))
+            book.save(path)
+        else:
+            def text(v):
+                if isinstance(v, float):
+                    return str(int(v)) if v.is_integer() else str(v).replace(".", ",")
+                return v
+            with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.writer(fh, delimiter=";")
+                writer.writerow(header)
+                writer.writerows([text(v) for v in row] for row in cur)
+
+
 def _fmt_duration(seconds):
     seconds = int(seconds)
     if seconds < 90:
@@ -504,31 +629,33 @@ def _rader(n):
 
 def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
          red_cats=None, inv_lists=None, min_similarity=DEFAULT_MIN_SIMILARITY,
-         dyntaxa_key="", sos_key="", messages=None, workers=WORKERS, fix_names=False):
+         dyntaxa_key="", sos_key="", messages=None, workers=WORKERS, fix_names=False,
+         cat_field=None, para_field=None, bird_field=None, hab_field=None, out_table=None):
     """Hela körningen. Returnerar en ordbok med räknare, för test och loggning."""
-    flag_fields = {"red": red_field, "prot": prot_field, "inv": inv_field}
-    chosen = {k: v for k, v in flag_fields.items() if v}
+    flag_fields = {"red": red_field, "prot": prot_field, "inv": inv_field, "cat": cat_field,
+                   "para": para_field, "bird": bird_field, "hab": hab_field}
+    chosen = {k: v.strip() for k, v in flag_fields.items() if v and v.strip()}
     if not chosen:
-        raise ValueError("Välj minst ett fält att fylla i: rödlistad, skyddad eller invasiv.")
-    if len({name_field, *chosen.values()}) != len(chosen) + 1:
-        raise ValueError("Artnamnsfältet och fälten för rödlistad, skyddad och invasiv måste "
-                         "vara olika fält.")
-    need_sos = bool(prot_field or inv_field)
+        raise ValueError("Välj minst ett fält att fylla i.")
+    if len({name_field.lower(), *(v.lower() for v in chosen.values())}) != len(chosen) + 1:
+        raise ValueError("Artnamnsfältet och fälten att fylla i måste vara olika fält.")
+    if not out_table and _read_only(in_table):
+        raise ValueError("Excel och CSV går inte att ändra på plats. Ange en utdatatabell.")
+    table = _paragraph_table() if "para" in chosen else None
+    need_sos = bool({"prot", "inv", "bird", "hab"} & set(chosen))
     if not dyntaxa_key:
         raise ValueError(_missing_key_text("Dyntaxa-nyckel", ENV_DYNTAXA))
     if need_sos and not sos_key:
         raise ValueError(_missing_key_text("SOS-nyckel", ENV_SOS) +
-                         " Den krävs för skyddad och invasiv.")
+                         " Den krävs för skyddad, invasiv och direktivbilagorna.")
     cats = {RED_CATEGORIES[c] for c in (red_cats or DEFAULT_RED)} if red_field else set()
     lists = [INVASIVE_LISTS[c] for c in (inv_lists or DEFAULT_INVASIVE)] if inv_field else []
 
-    fields = {f.name: f for f in arcpy.ListFields(in_table)}
-    for name in (name_field, *chosen.values()):
-        if name not in fields:
-            raise ValueError("Fältet {} finns inte i indata.".format(name))
-    if fields[name_field].type != "String":
+    source = _find_field(arcpy.ListFields(in_table), name_field)
+    if source is None:
+        raise ValueError("Fältet {} finns inte i indata.".format(name_field))
+    if source.type != "String":
         raise ValueError("Artnamnsfältet {} måste vara ett textfält.".format(name_field))
-    values = {k: _yes_no(in_table, fields[v]) for k, v in chosen.items()}
 
     # Steg 1: läs namnen. Lagret avgör vilka rader: urval och definitionsfråga gäller.
     messages.addMessage("Steg 1 av 4: läser artnamn")
@@ -550,6 +677,8 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
     # Steg 2: artlistor i SOS
     protected = set()
     invasive = set()
+    birds = {}
+    habitats = {}
     if need_sos:
         messages.addMessage("Steg 2 av 4: hämtar artlistor från SOS")
         if prot_field:
@@ -559,11 +688,19 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
             ids = _list_ids(list_id, sos_key)
             invasive |= ids
             messages.addMessage("    Artlista {}: {} taxa".format(list_id, len(ids)))
+        for key, annex_lists, target, what in (
+                ("bird", LISTS_BIRD, birds, "Fågeldirektivet"),
+                ("hab", LISTS_HABITAT, habitats, "Habitatdirektivet")):
+            if key in chosen:
+                for annex, list_ids in annex_lists.items():
+                    target[annex] = set().union(*(_list_ids(i, sos_key) for i in list_ids))
+                    messages.addMessage("    {} bilaga {}: {} taxa".format(
+                        what, annex, len(target[annex])))
     else:
         messages.addMessage("Steg 2 av 4: inga artlistor behövs")
 
     # Steg 3: slå upp namnen
-    resolver = Dyntaxa(dyntaxa_key, min_similarity, need_parents=need_sos)
+    resolver = Dyntaxa(dyntaxa_key, min_similarity, need_parents=need_sos or "para" in chosen)
     names = sorted(counts)
     results = {}
     t0 = time.time()
@@ -590,15 +727,52 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
     # Steg 4: skriv fälten
     messages.addMessage("Steg 4 av 4: skriver {} fält".format(len(chosen)))
     arcpy.SetProgressor("default", "Skriver fält")
+    # Med utdatatabell kopieras raderna först (urvalet följer med) och kopian ändras. För
+    # Excel och CSV byggs kopian i memory och skrivs till fil på slutet.
+    target = in_table
+    as_file = bool(out_table) and out_table.lower().endswith((".xlsx", ".csv"))
+    if out_table:
+        messages.addMessage("    Kopierar raderna")
+        target = r"memory\flagga_" + uuid.uuid4().hex if as_file else out_table
+        arcpy.conversion.ExportTable(in_table, target)
+        name_field = _copied_field(arcpy.ListFields(target), source.name)
+    else:
+        name_field = source.name
+    workspace = None if as_file else _workspace_path(target)
+
+    # Skapa fält som saknas och kontrollera typerna
+    fields = arcpy.ListFields(target)
+    new_fields = []
+    for key, wanted in chosen.items():
+        f = _find_field(fields, wanted)
+        if f is None:
+            valid = arcpy.ValidateFieldName(wanted, os.path.dirname(
+                arcpy.Describe(target).catalogPath))
+            f = _find_field(fields, valid)
+            if f is None:
+                new_fields.append([valid, "TEXT", wanted, TEXT_FIELDS.get(key, 10)])
+                f = valid
+        chosen[key] = getattr(f, "name", f)
+    if new_fields:
+        arcpy.management.AddFields(target, new_fields)
+        messages.addMessage("    Nya fält: " + ", ".join(x[2] for x in new_fields))
+    fields = {f.name: f for f in arcpy.ListFields(target)}
+    values = {k: _yes_no(target, fields[chosen[k]])
+              for k in chosen if k not in TEXT_FIELDS}
+    for key in chosen:
+        if key in TEXT_FIELDS and fields[chosen[key]].type != "String":
+            raise ValueError("Fältet {} måste vara ett textfält.".format(chosen[key]))
+
     tally = {k: [0, 0] for k in chosen}
+    too_short = {}
     updated = 0
     renamed = {}                   # gammalt namn -> (nytt namn, antal rader)
     too_long = set()
     max_len = fields[name_field].length
+    mismatch = []
     # Lager med bilagor/relationsklasser kräver en edit session för att kunna skrivas.
-    workspace = _workspace_path(in_table)
     session = arcpy.da.Editor(workspace) if workspace else contextlib.nullcontext()
-    with session, arcpy.da.UpdateCursor(in_table, [name_field] + list(chosen.values())) as cur:
+    with session, arcpy.da.UpdateCursor(target, [name_field] + list(chosen.values())) as cur:
         for row in cur:
             res = results.get((row[0] or "").strip())
             if not res or not res["ok"]:
@@ -612,7 +786,21 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
                     old = row[0].strip()
                     renamed[old] = (new, renamed.get(old, (new, 0))[1] + 1)
                     out[0] = new
-            for i, key in enumerate(chosen, 1):
+            for key, field_name in chosen.items():
+                if key in TEXT_FIELDS:
+                    if key == "cat":
+                        value = res["redlist"] or ""
+                    elif key == "para":
+                        value = _paragraph(table, res["taxonId"], res["ids"])
+                    else:
+                        value = _annexes(birds if key == "bird" else habitats, res["ids"])
+                    tally[key][0 if value else 1] += 1
+                    f = fields[field_name]
+                    if len(value) > f.length:
+                        too_short[field_name] = max(len(value), too_short.get(field_name, 0))
+                        value = None if f.isNullable else ""
+                    out.append(value or (None if f.isNullable else ""))
+                    continue
                 if key == "red":
                     flag = res["redlist"] in cats
                 elif key == "prot":
@@ -623,16 +811,44 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
                 out.append(values[key][0 if flag else 1])
             cur.updateRow(out)
             updated += 1
+            if "para" in chosen and "prot" in chosen and (
+                    bool(res["ids"] & protected) !=
+                    bool(_paragraph(table, res["taxonId"], res["ids"]))):
+                mismatch.append(res["label"])
+    if as_file:
+        messages.addMessage("    Skriver " + out_table)
+        try:
+            _write_file(target, out_table)
+        except PermissionError:
+            raise ValueError("Kan inte skriva {}. Stäng filen om den är öppen i Excel."
+                             .format(out_table))
+        finally:
+            try:
+                arcpy.management.Delete(target)
+            except arcpy.ExecuteError:
+                pass
 
     # Sammanfattning och varningar
     approx = {n: r for n, r in results.items() if r["ok"] and r["how"] == "närmaste"}
     missed = {n: r for n, r in results.items() if not r["ok"]}
     above = {n: r for n, r in results.items() if r["ok"] and r["above_species"]}
-    labels = {"red": "Rödlistad", "prot": "Skyddad", "inv": "Invasiv"}
     messages.addMessage("Klart: {} av {} rader uppdaterade".format(updated, n_rows))
     for key, (ja, nej) in tally.items():
-        messages.addMessage("    {} ({}): {} Ja, {} Nej".format(
-            labels[key], chosen[key], ja, nej))
+        messages.addMessage(("    {} ({}): {} med uppgift, {} utan" if key in TEXT_FIELDS
+                             else "    {} ({}): {} Ja, {} Nej").format(
+                                 LABELS[key], chosen[key], ja, nej))
+    if table:
+        messages.addMessage("Paragrafer enligt artskyddsförordningen ändrad t.o.m. SFS {}. "
+                            "Länsstyrelsernas egna fridlysningar ingår "
+                            "inte.".format(table["sfs"]))
+    for name, need in too_short.items():
+        messages.addWarningMessage("Fältet {} är för kort; {} tecken behövs. De för långa "
+                                   "värdena lämnades tomma.".format(name, need))
+    if mismatch:
+        found = sorted(set(mismatch))
+        messages.addWarningMessage(
+            "För {} taxa säger artlistan Fridlysta arter och paragraftabellen olika. "
+            "Kontrollera: {}".format(len(found), ", ".join(found[:MAX_LISTED])))
     if approx:
         messages.addMessage("{} namn matchades till närmaste träff i Dyntaxa. Kontrollera:"
                             .format(len(approx)))
@@ -730,6 +946,10 @@ def _write_tool_metadata(tool_cls, toolbox_alias):
         pass  # skrivskyddad plats: verktyget fungerar ändå, bara utan verktygstips
 
 
+def _needs_sos(p):
+    return any(p[n].value for n in ("prot_field", "inv_field", "bird_field", "hab_field"))
+
+
 class Toolbox:
     def __init__(self):
         self.label = "Flagga arter från Dyntaxa"
@@ -756,18 +976,20 @@ class FlaggaArter:
         p_name.filter.list = ["Text"]
         p_name.parameterDependencies = [p_in.name]
         flag = []
-        for name, display in (("red_field", "Fält för rödlistad"),
-                              ("prot_field", "Fält för skyddad"),
-                              ("inv_field", "Fält för invasiv")):
-            p = param(name, display, "Field")
-            p.filter.list = ["Text", "Short", "Long"]
+        for name, display in zip(FLAG_PARAMS, (
+                "Fält för rödlistad", "Fält för skyddad", "Fält för invasiv",
+                "Fält för rödlistekategori", "Fält för fridlyst enligt",
+                "Fält för fågeldirektivet", "Fält för habitatdirektivet")):
+            # Sammansatt typ: listan visar tabellens fält men ett nytt namn går att skriva.
+            p = param(name, display, ["Field", "GPString"])
             p.parameterDependencies = [p_in.name]
             flag.append(p)
         p_fix = param("fix_names", "Skriv om artnamn enligt Dyntaxa", "GPBoolean")
         p_fix.value = False
-        p_out = param("out_table", "Uppdaterad tabell", "GPTableView", "Derived",
-                      direction="Output")
-        p_out.parameterDependencies = [p_in.name]
+        p_out = param("out_table", "Utdatatabell", ["DETable", "DEFile"], direction="Output")
+        p_updated = param("updated_table", "Uppdaterad tabell", "GPTableView", "Derived",
+                          direction="Output")
+        p_updated.parameterDependencies = [p_in.name]
 
         cat = "Alternativ"
         p_red = param("red_cats", "Rödlistekategorier som räknas som rödlistad",
@@ -794,7 +1016,8 @@ class FlaggaArter:
         p_save = param("save_keys", "Spara nycklarna på den här datorn", "GPBoolean",
                        category=cat)
         p_save.value = False
-        return [p_in, p_name, *flag, p_fix, p_out, p_red, p_inv, p_sim, p_dyn, p_sos, p_save]
+        return [p_in, p_name, *flag, p_out, p_fix, p_updated, p_red, p_inv, p_sim,
+                p_dyn, p_sos, p_save]
 
     def isLicensed(self):
         return True
@@ -810,11 +1033,23 @@ class FlaggaArter:
 
     def updateMessages(self, parameters):
         p = self._p(parameters)
-        chosen = [n for n in ("red_field", "prot_field", "inv_field") if p[n].value]
+        chosen = [n for n in FLAG_PARAMS if p[n].value]
         if p["in_table"].value and not chosen:
-            p["red_field"].setErrorMessage(
-                "Välj minst ett fält att fylla i: rödlistad, skyddad eller invasiv.")
-        names = [p[n].valueAsText for n in ("name_field", *chosen) if p[n].value]
+            p["red_field"].setErrorMessage("Välj minst ett fält att fylla i.")
+        out = p["out_table"].valueAsText
+        if out:
+            ext = os.path.splitext(out)[1].lower()
+            if ext not in ("", ".dbf", ".xlsx", ".csv"):
+                p["out_table"].setErrorMessage(
+                    "Utdata måste vara en geodatabastabell, .dbf, .xlsx eller .csv.")
+        elif p["in_table"].value:
+            try:
+                if _read_only(p["in_table"].value):
+                    p["out_table"].setErrorMessage(
+                        "Excel och CSV går inte att ändra på plats. Ange en utdatatabell.")
+            except (OSError, RuntimeError, AttributeError):
+                pass
+        names = [p[n].valueAsText.lower() for n in ("name_field", *chosen) if p[n].value]
         if len(set(names)) != len(names):
             for n in chosen:
                 p[n].setErrorMessage("Fälten måste vara olika, och olika artnamnsfältet.")
@@ -825,9 +1060,10 @@ class FlaggaArter:
         dyn, sos = _keys(p["dyntaxa_key"], p["sos_key"])
         if not dyn:
             p["dyntaxa_key"].setErrorMessage(_missing_key_text("Dyntaxa-nyckel", ENV_DYNTAXA))
-        if (p["prot_field"].value or p["inv_field"].value) and not sos:
+        if _needs_sos(p) and not sos:
             p["sos_key"].setErrorMessage(_missing_key_text("SOS-nyckel", ENV_SOS) +
-                                         " Den krävs för skyddad och invasiv.")
+                                         " Den krävs för skyddad, invasiv och "
+                                         "direktivbilagorna.")
 
     def execute(self, parameters, messages):
         p = self._p(parameters)
@@ -835,8 +1071,7 @@ class FlaggaArter:
         try:
             dyn, sos = _keys(p["dyntaxa_key"], p["sos_key"])
             if p["save_keys"].value:
-                _remember_keys(p["dyntaxa_key"], p["sos_key"],
-                               bool(p["prot_field"].value or p["inv_field"].value), messages)
+                _remember_keys(p["dyntaxa_key"], p["sos_key"], _needs_sos(p), messages)
             _run(p["in_table"].value, p["name_field"].valueAsText,
                  p["red_field"].valueAsText, p["prot_field"].valueAsText,
                  p["inv_field"].valueAsText,
@@ -844,8 +1079,12 @@ class FlaggaArter:
                  inv_lists=list(p["inv_lists"].values or []),
                  min_similarity=p["min_similarity"].value or DEFAULT_MIN_SIMILARITY,
                  dyntaxa_key=dyn, sos_key=sos, messages=messages,
-                 fix_names=bool(p["fix_names"].value))
-            p["out_table"].value = p["in_table"].value
+                 fix_names=bool(p["fix_names"].value),
+                 cat_field=p["cat_field"].valueAsText, para_field=p["para_field"].valueAsText,
+                 bird_field=p["bird_field"].valueAsText, hab_field=p["hab_field"].valueAsText,
+                 out_table=p["out_table"].valueAsText)
+            if not p["out_table"].valueAsText:
+                p["updated_table"].value = p["in_table"].value
         except ValueError as exc:
             error = str(exc)
         finally:
