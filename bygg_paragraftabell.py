@@ -29,6 +29,12 @@ GROUPS = {"Orchidaceae": "8 §", "Lycopodiaceae": "9 §",        # bilaga 2
 # Stavfel och författarnamn i förordningstexten som annars gör att en svensk art missas.
 FIXES = {"Leucorrhina": "Leucorrhinia", "Rouy Asplenium": "Asplenium",
          "Mentha ×gracilis": "Mentha × gracilis"}
+# Arter som Dyntaxa har under ett annat namn eller en annan rang än bilaga 1 (märkta N).
+EXTRA = {"Dianthus arenarius": "7 §",           # subsp. arenarius, den enda i Sverige
+         "Silene involucrata": "7 §",           # Silene furcata subsp. angustiflora
+         "Rhinanthus osiliensis": "7 §",        # Rhinanthus oesilensis
+         "Sorbus teodori agg.": "7 §",          # Sorbus teodori
+         "Botrychium tenebrosum": "7 §"}        # ingår i Botrychium simplex
 FLAG = re.compile(r"^((?:(?:S|B|J|x|P|N|n|F|M|Ht|Hs|-) +){2,}"
                   r"(?:(?:S|B|J|x|P|N|n|F|M|Ht|Hs|-)(?: |$))?)\s*(.*)$")
 LATIN = re.compile(r"^([A-Z][a-zë-]+)(?: (?:[x×] )?([a-zë-]+))?"
@@ -122,7 +128,7 @@ def main():
     lines = raw.replace("\r", "").split("\n")
     amended = max(re.findall(r"Förordning \((\d{4}:\d+)\)", raw),
                   key=lambda x: tuple(map(int, x.split(":"))))
-    entries = _annex1(lines) + _annex2(lines)
+    entries = _annex1(lines) + _annex2(lines) + [([n], p) for n, p in EXTRA.items()]
     print("bilageposter:", len(entries), "senast ändrad genom", amended)
 
     m = _pyt()

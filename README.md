@@ -7,7 +7,7 @@ ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och fyller i va
 - ArcGIS Pro 3.x (utvecklat och testat på 3.6). Inga paket utöver dem som följer med Pro.
 - Prenumerationsnyckel från [api-portal.artdatabanken.se](https://api-portal.artdatabanken.se/):
   - Dyntaxa Taxon Service räcker för rödlistad.
-  - Species Observation System (SOS) krävs för skyddad, invasiv och direktivbilagorna. SOS-nyckeln fungerar också mot Dyntaxa, så en nyckel med båda prenumerationerna räcker.
+  - Species Observation System (SOS) krävs för invasiv och direktivbilagorna. SOS-nyckeln fungerar också mot Dyntaxa, så en nyckel med båda prenumerationerna räcker.
 - Internetåtkomst till `api.artdatabanken.se`.
 
 ## Lägga till i ArcGIS Pro
@@ -37,10 +37,9 @@ ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och fyller i va
 ## Så sätts fälten
 
 - Rödlistad: taxonets egen kategori i Dyntaxa ingår i de valda kategorierna.
-- Skyddad: taxonet finns i Artdatabankens artlista Fridlysta arter (SOS lista 1).
+- Skyddad: Ja om taxonet har en paragraf enligt Fridlyst enligt nedan, även bara i vissa län. Arter som förordningen endast förbjuder vissa fångstmetoder för (5 §, till exempel lax och mård) får Nej.
 - Invasiv: taxonet finns i någon av de valda artlistorna.
 - Fridlyst enligt: alla vilda fåglar får 4 §. Övriga slås upp i `paragrafer.json`, byggd ur artskyddsförordningen (2007:845) hos riksdagen: bilaga 1 märkta N eller n ger 4 a § (djur) eller 7 § (växter), bilaga 2 ger 5 a, 6, 8 eller 9 §, och orkidéer och lummerväxter får gruppens paragraf. Loggen visar vilken lydelse tabellen bygger på. Kör `propy bygg_paragraftabell.py` när förordningen ändrats.
-- Listan Fridlysta arter innehåller även arter som förordningen bara förbjuder vissa fångstmetoder för (5 §, till exempel lax och mård). De får Ja i skyddad men ingen paragraf, liksom några växter vars namn skiljer sig mellan förordningen och Dyntaxa. Säger både skyddad och paragraf olika varnar verktyget.
 - Fågeldirektivet: SOS artlistor 15 och 16. Habitatdirektivet: 9, 10, 11 och 12.
 - Skyddad och invasiv ärvs nedåt: en underart av en fridlyst art räknas som skyddad. Rödlistad ärvs inte, eftersom kategorin är satt per taxon.
 

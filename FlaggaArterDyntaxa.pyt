@@ -19,7 +19,7 @@ Dyntaxa Taxon Service : https://api.artdatabanken.se/taxonservice/v1
 Species Observation System (SOS), artlistor:
                         https://api.artdatabanken.se/species-observation-system/v1
                         GET /TaxonLists/{id}/Taxa -> [{id, scientificName, swedishName, ...}]
-                        1 Fridlysta arter, 4 Främmande arter i Sverige, 5 EU-förordning
+                        4 Främmande arter i Sverige, 5 EU-förordning
                         1143/2014, 42 Nationell förteckning över invasiva främmande arter
                         (id kontrollerade 2026-11-24). 9-10, 11, 12 Habitatdirektivets bilaga
                         2, 4 och 5; 15, 16 Fågeldirektivets bilaga 1 och 2 (2026-12-14).
@@ -27,7 +27,7 @@ Artskyddsförordningen  : paragrafer.json, byggd ur riksdagens text av bygg_para
                         Paragrafen finns varken i Dyntaxa eller SOS.
 Nycklar               : https://api-portal.artdatabanken.se/ (Ocp-Apim-Subscription-Key).
                         En Dyntaxa-nyckel räcker för namn och rödlistning. SOS-nyckeln krävs
-                        för skyddad och invasiv, och fungerar också mot Dyntaxa (kontrollerat);
+                        för invasiv och direktivbilagorna, och fungerar också mot Dyntaxa (kontrollerat);
                         Dyntaxa-nyckeln fungerar inte mot SOS (HTTP 401).
 
 Regler
@@ -36,10 +36,10 @@ Regler
   synonymer) på accepterade taxa. Auktor, "cf." och avslutande "sp." tas bort först.
 - Finns inget exakt namn används närmaste träff: söker på delar av namnet och rankar med
   difflib. Träffen måste nå Minsta likhet och får inte ligga nära ett annat taxon.
-- Rödlistad: taxonets egen kategori i Dyntaxa ingår i de valda kategorierna. Skyddad och
-  invasiv: taxonet eller något taxon över det (art, släkte, familj) finns i artlistan, så
-  en underart av en fridlyst art räknas som skyddad.
-- Fridlyst enligt: fåglar 4 §; annars tabellens post för taxonet, i andra hand för taxa över
+- Rödlistad: taxonets egen kategori i Dyntaxa ingår i de valda kategorierna. Invasiv:
+  taxonet eller något taxon över det (art, släkte, familj) finns i artlistan, så
+  en underart av en fridlyst art räknas som invasiv.
+- Skyddad och Fridlyst enligt: fåglar 4 §; annars tabellens post för taxonet, i andra hand för taxa över
   det (art, släkte), i tredje hand grupposter (orkidéer 8 §, lummerväxter 9 §).
 - Excel och CSV går bara att läsa i arcpy och kräver därför en utdatatabell.
 - Namn som inte kan matchas (eller är tomma) lämnas oförändrade och varnas om. Nej betyder
@@ -94,7 +94,6 @@ AMBIGUITY_MARGIN = 0.02        # närmaste träff får inte ha ett annat taxon s
 
 DEFAULT_MIN_SIMILARITY = 85
 
-LIST_PROTECTED = 1             # Fridlysta arter
 LISTS_BIRD = {"1": (15,), "2": (16,)}                  # bilaga -> artlistor i SOS
 LISTS_HABITAT = {"2": (9, 10), "4": (11,), "5": (12,)}
 PARAGRAPH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paragrafer.json")
@@ -154,9 +153,9 @@ TOOLTIPS = {
         "domän används dess ja/nej-värden." + _NEW
     ),
     "prot_field": (
-        "Fält som sätts till Ja om arten finns i Artdatabankens artlista Fridlysta arter "
-        "(artskyddsförordningen), annars Nej. En underart eller varietet av en fridlyst art "
-        "räknas som skyddad. Kräver SOS-nyckel." + _NEW
+        "Fält som sätts till Ja om arten är fridlyst enligt artskyddsförordningen (samma "
+        "tabell som Fridlyst enligt), annars Nej. Alla vilda fåglar är fridlysta. En "
+        "underart av en fridlyst art räknas som skyddad. Fridlyst bara i vissa län ger Ja." + _NEW
     ),
     "inv_field": (
         "Fält som sätts till Ja om arten finns i någon av de valda artlistorna för invasiva "
@@ -217,7 +216,7 @@ TOOLTIPS = {
         "geoprocessing-historik om den skrivs här."
     ),
     "sos_key": (
-        "Prenumerationsnyckel för Species Observation System, krävs för skyddad, invasiv och "
+        "Prenumerationsnyckel för Species Observation System, krävs för invasiv och "
         "direktivbilagorna. Lämnas den tom används en sparad nyckel eller miljövariabeln "
         + ENV_SOS + ". Nyckeln sparas i projektets geoprocessing-historik om den skrivs här."
     ),
@@ -641,13 +640,13 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
         raise ValueError("Artnamnsfältet och fälten att fylla i måste vara olika fält.")
     if not out_table and _read_only(in_table):
         raise ValueError("Excel och CSV går inte att ändra på plats. Ange en utdatatabell.")
-    table = _paragraph_table() if "para" in chosen else None
-    need_sos = bool({"prot", "inv", "bird", "hab"} & set(chosen))
+    table = _paragraph_table() if {"prot", "para"} & set(chosen) else None
+    need_sos = bool({"inv", "bird", "hab"} & set(chosen))
     if not dyntaxa_key:
         raise ValueError(_missing_key_text("Dyntaxa-nyckel", ENV_DYNTAXA))
     if need_sos and not sos_key:
         raise ValueError(_missing_key_text("SOS-nyckel", ENV_SOS) +
-                         " Den krävs för skyddad, invasiv och direktivbilagorna.")
+                         " Den krävs för invasiv och direktivbilagorna.")
     cats = {RED_CATEGORIES[c] for c in (red_cats or DEFAULT_RED)} if red_field else set()
     lists = [INVASIVE_LISTS[c] for c in (inv_lists or DEFAULT_INVASIVE)] if inv_field else []
 
@@ -675,15 +674,11 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
         raise ValueError("Inga artnamn att slå upp i {}.".format(name_field))
 
     # Steg 2: artlistor i SOS
-    protected = set()
     invasive = set()
     birds = {}
     habitats = {}
     if need_sos:
         messages.addMessage("Steg 2 av 4: hämtar artlistor från SOS")
-        if prot_field:
-            protected = _list_ids(LIST_PROTECTED, sos_key)
-            messages.addMessage("    Fridlysta arter: {} taxa".format(len(protected)))
         for list_id in lists:
             ids = _list_ids(list_id, sos_key)
             invasive |= ids
@@ -700,7 +695,7 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
         messages.addMessage("Steg 2 av 4: inga artlistor behövs")
 
     # Steg 3: slå upp namnen
-    resolver = Dyntaxa(dyntaxa_key, min_similarity, need_parents=need_sos or "para" in chosen)
+    resolver = Dyntaxa(dyntaxa_key, min_similarity, need_parents=need_sos or table is not None)
     names = sorted(counts)
     results = {}
     t0 = time.time()
@@ -769,7 +764,6 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
     renamed = {}                   # gammalt namn -> (nytt namn, antal rader)
     too_long = set()
     max_len = fields[name_field].length
-    mismatch = []
     # Lager med bilagor/relationsklasser kräver en edit session för att kunna skrivas.
     session = arcpy.da.Editor(workspace) if workspace else contextlib.nullcontext()
     with session, arcpy.da.UpdateCursor(target, [name_field] + list(chosen.values())) as cur:
@@ -804,17 +798,13 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
                 if key == "red":
                     flag = res["redlist"] in cats
                 elif key == "prot":
-                    flag = bool(res["ids"] & protected)
+                    flag = bool(_paragraph(table, res["taxonId"], res["ids"]))
                 else:
                     flag = bool(res["ids"] & invasive)
                 tally[key][0 if flag else 1] += 1
                 out.append(values[key][0 if flag else 1])
             cur.updateRow(out)
             updated += 1
-            if "para" in chosen and "prot" in chosen and (
-                    bool(res["ids"] & protected) !=
-                    bool(_paragraph(table, res["taxonId"], res["ids"]))):
-                mismatch.append(res["label"])
     if as_file:
         messages.addMessage("    Skriver " + out_table)
         try:
@@ -844,11 +834,6 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
     for name, need in too_short.items():
         messages.addWarningMessage("Fältet {} är för kort; {} tecken behövs. De för långa "
                                    "värdena lämnades tomma.".format(name, need))
-    if mismatch:
-        found = sorted(set(mismatch))
-        messages.addWarningMessage(
-            "För {} taxa säger artlistan Fridlysta arter och paragraftabellen olika. "
-            "Kontrollera: {}".format(len(found), ", ".join(found[:MAX_LISTED])))
     if approx:
         messages.addMessage("{} namn matchades till närmaste träff i Dyntaxa. Kontrollera:"
                             .format(len(approx)))
@@ -947,7 +932,7 @@ def _write_tool_metadata(tool_cls, toolbox_alias):
 
 
 def _needs_sos(p):
-    return any(p[n].value for n in ("prot_field", "inv_field", "bird_field", "hab_field"))
+    return any(p[n].value for n in ("inv_field", "bird_field", "hab_field"))
 
 
 class Toolbox:
@@ -1062,7 +1047,7 @@ class FlaggaArter:
             p["dyntaxa_key"].setErrorMessage(_missing_key_text("Dyntaxa-nyckel", ENV_DYNTAXA))
         if _needs_sos(p) and not sos:
             p["sos_key"].setErrorMessage(_missing_key_text("SOS-nyckel", ENV_SOS) +
-                                         " Den krävs för skyddad, invasiv och "
+                                         " Den krävs för invasiv och "
                                          "direktivbilagorna.")
 
     def execute(self, parameters, messages):
