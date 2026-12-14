@@ -25,6 +25,10 @@ Species Observation System (SOS), artlistor:
                         2, 4 och 5; 15, 16 Fågeldirektivets bilaga 1 och 2 (2026-12-14).
 Artskyddsförordningen  : paragrafer.json, byggd ur riksdagens text av bygg_paragraftabell.py.
                         Paragrafen finns varken i Dyntaxa eller SOS.
+Lokal nedladdning     : valfri Darwin Core Archive (dwca.zip) med Dyntaxas hela taxonomi,
+                        tabbseparerad: Taxon.csv (accepterade namn och synonymer),
+                        VernacularName.csv och SpeciesDistribution.csv (rödlistekategori i
+                        threatStatus). Ersätter Taxon Service; artlistorna kommer från SOS.
 Nycklar               : https://api-portal.artdatabanken.se/ (Ocp-Apim-Subscription-Key).
                         En Dyntaxa-nyckel räcker för namn och rödlistning. SOS-nyckeln krävs
                         för invasiv och direktivbilagorna, och fungerar också mot Dyntaxa (kontrollerat);
@@ -58,6 +62,7 @@ import concurrent.futures
 import contextlib
 import csv
 import difflib
+import io
 import json
 import os
 import re
@@ -66,6 +71,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from xml.sax.saxutils import escape
 
 import arcpy
@@ -97,6 +103,8 @@ DEFAULT_MIN_SIMILARITY = 85
 LISTS_BIRD = {"1": (15,), "2": (16,)}                  # bilaga -> artlistor i SOS
 LISTS_HABITAT = {"2": (9, 10), "4": (11,), "5": (12,)}
 PARAGRAPH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paragrafer.json")
+DYNTAXA_PAGE = "https://artfakta.se/metadata/dyntaxa"
+BUNDLED_DWCA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dwca.zip")
 FLAG_PARAMS = ("red_field", "prot_field", "inv_field",
                "cat_field", "para_field", "bird_field", "hab_field")
 TEXT_FIELDS = {"cat": 10, "para": 50, "bird": 50, "hab": 50}   # nya textfälts längd
@@ -203,6 +211,17 @@ TOOLTIPS = {
         "förteckningen. Alla främmande arter i Sverige är en mycket större lista (omkring "
         "5 000 taxa) som också innehåller arter som inte är invasiva. Gäller bara när ett "
         "fält för invasiv är valt."
+    ),
+    "dwca_file": (
+        "Nedladdning av Dyntaxa (dwca.zip). Förvald är filen som följer med verktyget. Namn, "
+        "släktskap och rödlistekategori slås upp i filen: snabbt och utan Dyntaxa-nyckel. "
+        "Uppgifterna är så gamla som filen; en nyare hämtas på " + DYNTAXA_PAGE + ". Töm "
+        "fältet för att i stället slå upp på nätet. Invasiv och direktivbilagorna hämtas "
+        "alltid från SOS."
+    ),
+    "db_info": (
+        "Datum då den valda Dyntaxa-filen skapades och sidan där en nyare kan hämtas: "
+        + DYNTAXA_PAGE
     ),
     "min_similarity": (
         "Hur lik närmaste träff i Dyntaxa ska vara i procent när namnet inte finns exakt. "
@@ -483,6 +502,22 @@ class Dyntaxa:
                 "above_species": t["category"]["value"] in RANKS_ABOVE_SPECIES}
 
 
+def _dwca_date(path):
+    """Datum då filen skapades (ur Taxon.csv i arkivet)."""
+    with zipfile.ZipFile(path) as z:
+        return "{}-{:02}-{:02}".format(*z.getinfo("Taxon.csv").date_time[:3])
+
+
+def _db_info(path):
+    """Raden som visar i dialogen vilken Dyntaxa som används."""
+    if not path:
+        return "Uppslag på nätet (aktuella uppgifter). " + DYNTAXA_PAGE
+    try:
+        return "Databasen uppdaterad {}. Nyare: {}".format(_dwca_date(path), DYNTAXA_PAGE)
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return "Filen går inte att läsa. Hämta en ny på " + DYNTAXA_PAGE
+
+
 def _paragraph_table():
     try:
         with open(PARAGRAPH_FILE, encoding="utf-8") as fh:
@@ -507,6 +542,77 @@ def _annexes(lists, ids):
     """"Bilaga 1, 2" för de bilagor vars artlistor innehåller taxonet, annars ""."""
     hits = [annex for annex, members in lists.items() if ids & members]
     return "Bilaga " + ", ".join(hits) if hits else ""
+
+
+class LocalDyntaxa(Dyntaxa):
+    """Samma uppslag som Dyntaxa, men ur en nedladdad dwca.zip."""
+
+    def __init__(self, path, min_similarity, need_parents):
+        super().__init__("", min_similarity, need_parents)
+        self.names = {}            # taxon-id -> [(namn, kategori, rekommenderat)]
+        self.info = {}             # taxon-id -> (rang, förälder)
+        self.redlist = {}
+        try:
+            with zipfile.ZipFile(path) as z:
+                self.date = _dwca_date(path)
+                for r in self._rows(z, "Taxon.csv"):
+                    taxon_id, status = self._id(r["acceptedNameUsageID"]), r["taxonomicStatus"]
+                    if status == "misapplied" or taxon_id is None:
+                        continue
+                    accepted = status == "accepted"
+                    if accepted:
+                        self.info[taxon_id] = (r["taxonRank"], self._id(r["parentNameUsageID"]))
+                    self.names.setdefault(taxon_id, []).append(
+                        (r["scientificName"], "ScientificName", accepted))
+                for r in self._rows(z, "VernacularName.csv"):
+                    if r["language"] == "sv":
+                        self.names.setdefault(self._id(r["taxonId"]), []).append(
+                            (r["vernacularName"], "SwedishName", r["isPreferredName"] == "true"))
+                for r in self._rows(z, "SpeciesDistribution.csv"):
+                    if r["threatStatus"]:
+                        self.redlist[self._id(r["taxonId"])] = r["threatStatus"]
+        except (OSError, KeyError, zipfile.BadZipFile) as exc:
+            raise ValueError("Kan inte läsa Dyntaxa-nedladdningen {}: {}".format(path, exc))
+        self.index = [(_fold(n[0]), i) for i, names in self.names.items() if i in self.info
+                      for n in names]
+
+    @staticmethod
+    def _rows(z, name):
+        with z.open(name) as fh:
+            text = io.TextIOWrapper(fh, "utf-8-sig", newline="\n")
+            header = next(text).rstrip("\r\n").split("\t")
+            for line in text:
+                yield dict(zip(header, line.rstrip("\r\n").split("\t")))
+
+    @staticmethod
+    def _id(urn):
+        tail = urn.rsplit(":", 1)[-1]
+        return int(tail) if tail.isdigit() else None
+
+    def _taxon(self, taxon_id):
+        rank = self.info[taxon_id][0]
+        status = self.redlist.get(taxon_id)
+        return {"taxonId": taxon_id, "status": {"value": "Accepted"},
+                "category": {"value": rank[:1].upper() + rank[1:], "name": rank},
+                "redlistCategory": "({})".format(status) if status else None,
+                "names": [{"name": n, "category": {"value": c}, "isRecommended": r}
+                          for n, c, r in self.names[taxon_id]]}
+
+    def _search(self, text, page=1):
+        if (text, page) not in self._search_memo:
+            key = _fold(text)
+            ids = dict.fromkeys(i for name, i in self.index if key in name)
+            self._search_memo[text, page] = {"data": [self._taxon(i) for i in ids],
+                                             "totalNrOfPages": 1}
+        return self._search_memo[text, page]
+
+    def parents(self, taxon_id):
+        found = set()
+        parent = self.info.get(taxon_id, (None, None))[1]
+        while parent is not None and parent not in found:
+            found.add(parent)
+            parent = self.info.get(parent, (None, None))[1]
+        return found
 
 
 def _list_ids(list_id, key):
@@ -629,7 +735,8 @@ def _rader(n):
 def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
          red_cats=None, inv_lists=None, min_similarity=DEFAULT_MIN_SIMILARITY,
          dyntaxa_key="", sos_key="", messages=None, workers=WORKERS, fix_names=False,
-         cat_field=None, para_field=None, bird_field=None, hab_field=None, out_table=None):
+         cat_field=None, para_field=None, bird_field=None, hab_field=None, out_table=None,
+         dwca_file=None):
     """Hela körningen. Returnerar en ordbok med räknare, för test och loggning."""
     flag_fields = {"red": red_field, "prot": prot_field, "inv": inv_field, "cat": cat_field,
                    "para": para_field, "bird": bird_field, "hab": hab_field}
@@ -642,7 +749,7 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
         raise ValueError("Excel och CSV går inte att ändra på plats. Ange en utdatatabell.")
     table = _paragraph_table() if {"prot", "para"} & set(chosen) else None
     need_sos = bool({"inv", "bird", "hab"} & set(chosen))
-    if not dyntaxa_key:
+    if not dyntaxa_key and not dwca_file:
         raise ValueError(_missing_key_text("Dyntaxa-nyckel", ENV_DYNTAXA))
     if need_sos and not sos_key:
         raise ValueError(_missing_key_text("SOS-nyckel", ENV_SOS) +
@@ -695,7 +802,15 @@ def _run(in_table, name_field, red_field=None, prot_field=None, inv_field=None,
         messages.addMessage("Steg 2 av 4: inga artlistor behövs")
 
     # Steg 3: slå upp namnen
-    resolver = Dyntaxa(dyntaxa_key, min_similarity, need_parents=need_sos or table is not None)
+    need_parents = need_sos or table is not None
+    if dwca_file:
+        messages.addMessage("    Läser Dyntaxa-nedladdningen")
+        arcpy.SetProgressorLabel("Läser Dyntaxa-nedladdningen")
+        resolver = LocalDyntaxa(dwca_file, min_similarity, need_parents)
+        messages.addMessage("    {} taxa. Databasen uppdaterad {}, se {}".format(
+            len(resolver.info), resolver.date, DYNTAXA_PAGE))
+    else:
+        resolver = Dyntaxa(dyntaxa_key, min_similarity, need_parents)
     names = sorted(counts)
     results = {}
     t0 = time.time()
@@ -971,6 +1086,13 @@ class FlaggaArter:
             flag.append(p)
         p_fix = param("fix_names", "Skriv om artnamn enligt Dyntaxa", "GPBoolean")
         p_fix.value = False
+        p_dwca = param("dwca_file", "Dyntaxa-databas (dwca.zip)", "DEFile")
+        p_dwca.filter.list = ["zip"]
+        if os.path.exists(BUNDLED_DWCA):
+            p_dwca.value = BUNDLED_DWCA
+        p_info = param("db_info", "Databasens datum", "GPString")
+        p_info.enabled = False
+        p_info.value = _db_info(p_dwca.valueAsText)
         p_out = param("out_table", "Utdatatabell", ["DETable", "DEFile"], direction="Output")
         p_updated = param("updated_table", "Uppdaterad tabell", "GPTableView", "Derived",
                           direction="Output")
@@ -1001,7 +1123,7 @@ class FlaggaArter:
         p_save = param("save_keys", "Spara nycklarna på den här datorn", "GPBoolean",
                        category=cat)
         p_save.value = False
-        return [p_in, p_name, *flag, p_out, p_fix, p_updated, p_red, p_inv, p_sim,
+        return [p_in, p_name, *flag, p_out, p_fix, p_dwca, p_info, p_updated, p_red, p_inv, p_sim,
                 p_dyn, p_sos, p_save]
 
     def isLicensed(self):
@@ -1015,6 +1137,7 @@ class FlaggaArter:
         p = self._p(parameters)
         p["red_cats"].enabled = bool(p["red_field"].value)
         p["inv_lists"].enabled = bool(p["inv_field"].value)
+        p["db_info"].value = _db_info(p["dwca_file"].valueAsText)
 
     def updateMessages(self, parameters):
         p = self._p(parameters)
@@ -1043,7 +1166,7 @@ class FlaggaArter:
         if p["inv_field"].value and not p["inv_lists"].values:
             p["inv_lists"].setErrorMessage("Välj minst en artlista.")
         dyn, sos = _keys(p["dyntaxa_key"], p["sos_key"])
-        if not dyn:
+        if not dyn and not p["dwca_file"].value:
             p["dyntaxa_key"].setErrorMessage(_missing_key_text("Dyntaxa-nyckel", ENV_DYNTAXA))
         if _needs_sos(p) and not sos:
             p["sos_key"].setErrorMessage(_missing_key_text("SOS-nyckel", ENV_SOS) +
@@ -1067,7 +1190,8 @@ class FlaggaArter:
                  fix_names=bool(p["fix_names"].value),
                  cat_field=p["cat_field"].valueAsText, para_field=p["para_field"].valueAsText,
                  bird_field=p["bird_field"].valueAsText, hab_field=p["hab_field"].valueAsText,
-                 out_table=p["out_table"].valueAsText)
+                 out_table=p["out_table"].valueAsText,
+                 dwca_file=p["dwca_file"].valueAsText)
             if not p["out_table"].valueAsText:
                 p["updated_table"].value = p["in_table"].value
         except ValueError as exc:

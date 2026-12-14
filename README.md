@@ -5,10 +5,14 @@ ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och fyller i va
 ## Krav
 
 - ArcGIS Pro 3.x (utvecklat och testat på 3.6). Inga paket utöver dem som följer med Pro.
-- Prenumerationsnyckel från [api-portal.artdatabanken.se](https://api-portal.artdatabanken.se/):
-  - Dyntaxa Taxon Service räcker för rödlistad.
+- Ingen nyckel behövs för rödlistad, skyddad, rödlistekategori och paragraf med den medföljande databasen. För övrigt prenumerationsnyckel från [api-portal.artdatabanken.se](https://api-portal.artdatabanken.se/):
+  - Dyntaxa Taxon Service, bara när databasfältet töms och namnen slås upp på nätet.
   - Species Observation System (SOS) krävs för invasiv och direktivbilagorna. SOS-nyckeln fungerar också mot Dyntaxa, så en nyckel med båda prenumerationerna räcker.
 - Internetåtkomst till `api.artdatabanken.se`.
+
+## Dyntaxa-databasen
+
+`dwca.zip` är Dyntaxas nedladdning (SLU Artdatabanken, CC0) och förvald i verktyget. **Uppdaterad 2026-12-14.** Dialogen och loggen visar datumet för den valda filen. En nyare hämtas på [artfakta.se/metadata/dyntaxa](https://artfakta.se/metadata/dyntaxa); ersätt `dwca.zip` bredvid verktygslådan. Töm fältet för att slå upp på nätet i stället. Skillnad: filen ger `LC` som rödlistekategori, nätuppslaget lämnar fältet tomt för arter som inte är rödlistade.
 
 ## Lägga till i ArcGIS Pro
 
@@ -31,6 +35,8 @@ ArcGIS Pro-verktyg som slår upp artnamnen i ett fält i Dyntaxa och fyller i va
 | Rödlistekategorier | Standard RE, CR, EN, VU, NT. DD kan läggas till. |
 | Artlistor för invasiv | Standard EU-förordning 1143/2014 och Nationell förteckning över invasiva främmande arter. Alla främmande arter i Sverige kan väljas. |
 | Minsta likhet (%) | Standard 85. Gräns för närmaste träff. 100 kräver exakt namn. |
+| Dyntaxa-databas | Förvald: medföljande `dwca.zip`. Tomt fält ger uppslag på nätet. |
+| Databasens datum | Visar när den valda filen skapades och var en nyare finns. |
 | Dyntaxa-nyckel, SOS-nyckel | Lämnas tomma om nyckeln är sparad eller finns i miljövariabeln `DYNTAXA_KEY` respektive `ARTDATABANKEN_API_KEY`. |
 | Spara nycklarna | Sparar i Windows Autentiseringshanteraren, samma post som verktyget Rapportera till Artportalen. |
 
